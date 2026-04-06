@@ -122,24 +122,71 @@ local function PurgeOldRecords()
 end
 
 -- ── Crash dalgasından önceki prop spawn'larını bul ───────────
-local function FindSuspectsForWave(waveTime)
+-- crashedPlayerIds: crash olan oyuncuları şüpheli listesinden çıkarmak için
+local function FindSuspectsForWave(waveTime, crashedPlayerIds)
     local windowStart = waveTime - Config.PropLookbackSeconds
     local windowEnd   = waveTime  -- dalganın başlangıç anına kadar
 
+    -- Crash olan oyuncuları hızlı arama için set'e çevir
+    local crashedSet = {}
+    for _, pid in ipairs(crashedPlayerIds or {}) do
+        crashedSet[pid] = true
+    end
+
     -- O pencerede prop spawn eden oyuncular
     local suspects = {}  -- [playerId] = { count=N, models={...} }
+    local totalSpawns = 0
+    local playerCount = 0
 
     for _, rec in ipairs(spawnHistory) do
         if rec.time >= windowStart and rec.time <= windowEnd then
-            if not suspects[rec.playerId] then
-                suspects[rec.playerId] = { count = 0, models = {} }
+            -- Crash olan oyuncuları şüpheli listesinden çıkar
+            -- (kurbanlar genelde saldırgan değildir)
+            if not crashedSet[rec.playerId] then
+                if not suspects[rec.playerId] then
+                    suspects[rec.playerId] = { count = 0, models = {}, score = 0 }
+                    playerCount = playerCount + 1
+                end
+                suspects[rec.playerId].count = suspects[rec.playerId].count + 1
+                totalSpawns = totalSpawns + 1
+                table.insert(suspects[rec.playerId].models, rec.modelHash)
             end
-            suspects[rec.playerId].count = suspects[rec.playerId].count + 1
-            table.insert(suspects[rec.playerId].models, rec.modelHash)
         end
     end
 
-    return suspects
+    -- ── Anomali Puanlama ──────────────────────────────────────
+    -- Ortalama spawn sayısından sapma bazlı skor hesapla
+    -- Skor = (oyuncunun spawn sayısı) / (ortalama spawn sayısı)
+    -- Skor > Config.AnomalyMultiplier → anormal aktivite
+    if playerCount == 0 then
+        return suspects, 0
+    end
+
+    local avgSpawns = totalSpawns / playerCount
+    local anomalyMultiplier = Config.AnomalyMultiplier or 2.0
+
+    for pid, data in pairs(suspects) do
+        if avgSpawns > 0 then
+            data.score = data.count / avgSpawns
+            data.isAnomaly = data.score >= anomalyMultiplier
+        else
+            -- Pencerede spawn varsa ama ortalama 0 ise (olası değil ama savunmacı kontrol)
+            data.score = 0
+            data.isAnomaly = false
+        end
+    end
+
+    -- Tek oyuncu spawn etmişse → başka referans noktası yok → doğrudan anormal say
+    if playerCount == 1 then
+        for _, data in pairs(suspects) do
+            if data.count > 0 then
+                data.score = data.count  -- mutlak spawn sayısı skor olarak
+                data.isAnomaly = true
+            end
+        end
+    end
+
+    return suspects, avgSpawns
 end
 
 -- ── Şüpheliye aksiyon uygula ────────────────────────────────
@@ -194,16 +241,18 @@ local function RunCrashCorrelation()
 
     -- Crash olan oyuncuların listesi
     local crashedNames = {}
+    local crashedPlayerIds = {}
     for _, ev in ipairs(recentCrashes) do
         table.insert(crashedNames, string.format("%s (ID:%d)", ev.name, ev.playerId))
+        table.insert(crashedPlayerIds, ev.playerId)
     end
 
-    -- Şüphelileri bul
-    local suspects = FindSuspectsForWave(waveStartTime)
+    -- Şüphelileri bul (crash olan oyuncuları hariç tut + anomali puanla)
+    local suspects, avgSpawns = FindSuspectsForWave(waveStartTime, crashedPlayerIds)
 
     local suspectLines = {}
     local topSuspectId = nil
-    local topSuspectCount = 0
+    local topSuspectScore = 0
 
     for pid, data in pairs(suspects) do
         local modelList = {}
@@ -215,12 +264,14 @@ local function RunCrashCorrelation()
             end
         end
         local pName = GetPlayerName(tonumber(pid)) or "Bilinmiyor"
+        local anomalyTag = data.isAnomaly and " ⚠️ ANORMAL" or ""
         table.insert(suspectLines, string.format(
-            "**%s** (ID:%d) → %d prop | Modeller: %s",
-            pName, pid, data.count, table.concat(modelList, ", ")
+            "**%s** (ID:%d) → %d prop (skor: %.1f)%s | Modeller: %s",
+            pName, pid, data.count, data.score, anomalyTag, table.concat(modelList, ", ")
         ))
-        if data.count > topSuspectCount then
-            topSuspectCount = data.count
+        -- En yüksek anomali skoruna göre şüpheli seç
+        if data.score > topSuspectScore then
+            topSuspectScore = data.score
             topSuspectId    = pid
         end
     end
@@ -230,8 +281,8 @@ local function RunCrashCorrelation()
         Config.Colors.danger,
         "🚨 CRASH DALGASI TESPİT EDİLDİ",
         string.format(
-            "**%d saniye içinde %d oyuncu crash yedi!**\nOtomatik korelasyon şüpheli prop spawn'larını inceliyor.",
-            Config.CrashWindowSeconds, crashCount
+            "**%d saniye içinde %d oyuncu crash yedi!**\nOtomatik korelasyon şüpheli prop spawn'larını inceliyor.\nOrtalama spawn: **%.1f** | Anomali eşiği: **×%.1f**",
+            Config.CrashWindowSeconds, crashCount, avgSpawns, Config.AnomalyMultiplier or 2.0
         ),
         {
             {
@@ -254,29 +305,48 @@ local function RunCrashCorrelation()
         }
     )
 
-    -- Şüpheli yoksa çık
+    -- Şüpheli yoksa veya anomali yoksa çık
     if not topSuspectId then
         Log("Şüpheli bulunamadı, aksiyon alınmıyor.")
         return
     end
 
-    -- ── En yüksek aktiviteli şüpheliye aksiyon ──
+    -- Anomali kontrolü: en yüksek skorlu şüpheli gerçekten anormal mi?
+    local topSuspectData = suspects[topSuspectId]
+    if not topSuspectData.isAnomaly then
+        Log(("Şüpheli %s (ID:%d) bulundu ama anomali eşiğini aşmıyor (skor: %.1f < %.1f). Aksiyon alınmıyor."):format(
+            GetPlayerName(tonumber(topSuspectId)) or "?", topSuspectId, topSuspectData.score, Config.AnomalyMultiplier or 2.0))
+
+        SendWebhook(
+            Config.Colors.info,
+            "ℹ️ Anomali Eşiği Aşılmadı",
+            string.format(
+                "Crash dalgası tespit edildi ama hiçbir oyuncu anomali eşiğini aşmadı.\nEn yüksek skor: **%.1f** (eşik: **×%.1f**)",
+                topSuspectData.score, Config.AnomalyMultiplier or 2.0
+            ),
+            {}
+        )
+        return
+    end
+
+    -- ── En yüksek anomali skorlu şüpheliye aksiyon ──
     local info = GetPlayerInfo(topSuspectId)
     local suspectModels = {}
     local seen2 = {}
-    for _, h in ipairs(suspects[topSuspectId].models) do
+    for _, h in ipairs(topSuspectData.models) do
         if not seen2[h] then seen2[h] = true; table.insert(suspectModels, HashHex(h)) end
     end
 
-    Log(("ŞÜPHELİ: %s (ID:%d) → %d prop spawn"):format(
-        info.name, topSuspectId, topSuspectCount))
+    Log(("ŞÜPHELİ: %s (ID:%d) → %d prop spawn, anomali skoru: %.1f"):format(
+        info.name, topSuspectId, topSuspectData.count, topSuspectData.score))
 
     SendWebhook(
         Config.Colors.warning,
         "🔎 Şüpheli Tespit Edildi",
         string.format(
-            "**%s** kilitlendi — crash dalgasından önceki **%d saniye** içinde **%d prop** spawn etmiş.",
-            info.name, Config.PropLookbackSeconds, topSuspectCount
+            "**%s** kilitlendi — crash dalgasından önceki **%d saniye** içinde **%d prop** spawn etmiş.\nAnomali skoru: **%.1f** (eşik: **×%.1f**)",
+            info.name, Config.PropLookbackSeconds, topSuspectData.count,
+            topSuspectData.score, Config.AnomalyMultiplier or 2.0
         ),
         {
             { name = "👤 Oyuncu",        value = info.name,                              inline = true  },
@@ -289,8 +359,8 @@ local function RunCrashCorrelation()
     )
 
     ActOnSuspect(topSuspectId,
-        string.format("Crash dalgası öncesi %d prop spawn (%s)",
-            topSuspectCount, table.concat(suspectModels, ",")))
+        string.format("Crash dalgası öncesi %d prop spawn, anomali skoru: %.1f (%s)",
+            topSuspectData.count, topSuspectData.score, table.concat(suspectModels, ",")))
 end
 
 -- ────────────────────────────────────────────────────────────
@@ -375,10 +445,10 @@ AddEventHandler("playerDropped", function(reason)
 
     -- "Crash" kelimesini içeriyor mu?
     --  FiveM crash nedenleri şunları içerebilir:
-    --   "Game crashed: ...", "Exiting", "crash", "timeout" (timeout crash değildir)
+    --   "Game crashed: ...", "crash", "timeout" (timeout crash değildir)
+    --  NOT: "exiting" kaldırıldı — Alt+F4 veya normal çıkışlarda da dönebilir
+    --       ve false positive crash dalgalarına neden olabilir.
     local isCrash = lReason:find("crash") ~= nil
-                 or lReason:find("game crashed") ~= nil
-                 or lReason:find("exiting") ~= nil   -- bazı crash türleri bunu döner
 
     -- Sadece gerçek crash'leri say; normal disconnect'leri atla
     -- "Disconnected", "Quit", "Kicked" → crash değil
@@ -388,16 +458,6 @@ AddEventHandler("playerDropped", function(reason)
                      or lReason:find("connecting to another server") ~= nil
 
     if isCleanExit then return end  -- Temiz çıkış → korelasyona dahil etme
-
-    -- Temizlik + yeni drop zaman damgası
-    suspectStrikes[src] = nil
-    spawnHistory = (function()
-        local out = {}
-        for _, r in ipairs(spawnHistory) do
-            if r.playerId ~= src then table.insert(out, r) end
-        end
-        return out
-    end)()
 
     if isCrash then
         Log(("CRASH DROP: %s (ID:%d) | Sebep: %s"):format(name, src, reason))
@@ -409,9 +469,22 @@ AddEventHandler("playerDropped", function(reason)
             reason   = reason,
         })
 
-        -- Her crash sonrası korelasyonu çalıştır
+        -- ÖNEMLİ: Korelasyonu spawn geçmişi temizlenmeden ÖNCE çalıştır.
+        -- Aksi halde saldırgan kendisi crash/disconnect olursa
+        -- spawn geçmişi silinir ve korelasyon şüpheli bulamaz.
         RunCrashCorrelation()
     end
+
+    -- Temizlik: ayrılan oyuncunun verilerini sil
+    -- (korelasyondan SONRA yapılır — böylece saldırganın verileri kaçırılmaz)
+    suspectStrikes[src] = nil
+    spawnHistory = (function()
+        local out = {}
+        for _, r in ipairs(spawnHistory) do
+            if r.playerId ~= src then table.insert(out, r) end
+        end
+        return out
+    end)()
 end)
 
 -- ────────────────────────────────────────────────────────────

@@ -46,6 +46,20 @@ Config.ModelWhitelist = {
     -- [joaat("prop_benim_custom_propu")] = true,
 }
 
+-- ── Client Bildirim Rate Limit ───────────────────────────────
+-- Bir oyuncunun dakikada gönderebileceği maksimum client tespit bildirimi
+Config.ClientReportMaxPerMinute = 5
+
+-- Client bildirimleri kara listeye otomatik eklensin mi?
+-- false → sadece logla + Discord bildir (güvenli mod, önerilir)
+-- true  → eski davranış: hash'i otomatik kara listeye al (manipülasyon riski!)
+Config.ClientAutoBlacklist = false
+
+-- ── Anomali Tespiti ──────────────────────────────────────────
+-- Şüpheli puanlama: crash olan oyuncuları şüpheli listesinden çıkar
+-- ve ortalama spawn sayısından sapma bazlı skor hesapla
+Config.AnomalyMultiplier = 2.0  -- ortalamadan kaç kat fazla spawn → şüpheli
+
 -- ── Konsol Loglama ───────────────────────────────────────────
 Config.LogToConsole    = true
 Config.LogAllSpawns    = false  -- her prop spawn'ını logla (debug)
