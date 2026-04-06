@@ -158,7 +158,11 @@ local function FindSuspectsForWave(waveTime, crashedPlayerIds)
     -- Ortalama spawn sayısından sapma bazlı skor hesapla
     -- Skor = (oyuncunun spawn sayısı) / (ortalama spawn sayısı)
     -- Skor > Config.AnomalyMultiplier → anormal aktivite
-    local avgSpawns = playerCount > 0 and (totalSpawns / playerCount) or 0
+    if playerCount == 0 then
+        return suspects, 0
+    end
+
+    local avgSpawns = totalSpawns / playerCount
     local anomalyMultiplier = Config.AnomalyMultiplier or 2.0
 
     for pid, data in pairs(suspects) do
@@ -166,9 +170,19 @@ local function FindSuspectsForWave(waveTime, crashedPlayerIds)
             data.score = data.count / avgSpawns
             data.isAnomaly = data.score >= anomalyMultiplier
         else
-            -- Sadece tek kişi spawn etmişse, zaten şüpheli
-            data.score = data.count > 0 and 999 or 0
-            data.isAnomaly = data.count > 0
+            -- Pencerede spawn varsa ama ortalama 0 ise (olası değil ama savunmacı kontrol)
+            data.score = 0
+            data.isAnomaly = false
+        end
+    end
+
+    -- Tek oyuncu spawn etmişse → başka referans noktası yok → doğrudan anormal say
+    if playerCount == 1 then
+        for _, data in pairs(suspects) do
+            if data.count > 0 then
+                data.score = data.count  -- mutlak spawn sayısı skor olarak
+                data.isAnomaly = true
+            end
         end
     end
 
@@ -435,7 +449,6 @@ AddEventHandler("playerDropped", function(reason)
     --  NOT: "exiting" kaldırıldı — Alt+F4 veya normal çıkışlarda da dönebilir
     --       ve false positive crash dalgalarına neden olabilir.
     local isCrash = lReason:find("crash") ~= nil
-                 or lReason:find("game crashed") ~= nil
 
     -- Sadece gerçek crash'leri say; normal disconnect'leri atla
     -- "Disconnected", "Quit", "Kicked" → crash değil
